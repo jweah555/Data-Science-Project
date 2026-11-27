@@ -1,2 +1,9 @@
 compiled.csv
 data.csv
+ProjectProgress.txt
+syllabusProjectInstructions.txt
+
+.streamlit/secrets.toml
+.agents/
+.claude/
+__pycache__/
