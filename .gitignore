@@ -7,3 +7,4 @@ syllabusProjectInstructions.txt
 .agents/
 .claude/
 __pycache__/
+sample_50k_analysis.csv
