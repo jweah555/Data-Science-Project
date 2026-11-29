@@ -1442,8 +1442,48 @@ language for late learners, or one country of residence for native speakers.
         }).round(1)
         st.dataframe(mix)
 
-    st.write("First rows of the cleaned sample:")
-    st.dataframe(data.head())
+    # --- Before and after preview ------------------------------------------
+    st.subheader("Before and after preview")
+    st.write(
+        "The same participants, shown as they were in the sample before any "
+        "cleaning (after Step 2) and as they are after every cleaning step. Rows "
+        "are in the same order in both tables, so row 1 is the same person in each."
+    )
+    preview_rows = st.slider("Rows to preview", min_value=5, max_value=50, value=10,
+                             step=5)
+
+    before_preview = sampled.head(preview_rows)
+    after_preview = data.head(preview_rows)
+    same_people = (before_preview["id"].astype(int).values
+                   == after_preview["id"].values).all()
+
+    st.markdown(f"**Before cleaning:** {len(sampled):,} rows × "
+                f"{sampled.shape[1]} columns")
+    st.dataframe(before_preview, hide_index=True)
+
+    st.markdown(f"**After cleaning:** {len(data):,} rows × {data.shape[1]} columns")
+    st.dataframe(after_preview, hide_index=True)
+
+    if not same_people:
+        st.warning("The two previews do not show the same participants in the "
+                   "same order.")
+
+    removed = [c for c in sampled.columns if c not in data.columns]
+    added = [c for c in data.columns if c not in sampled.columns]
+    q_removed = [c for c in removed if pd.Series([c]).str.match(Q_COLUMN_PATTERN)[0]]
+    other_removed = [c for c in removed if c not in q_removed]
+    with st.expander(f"Column changes: {len(removed)} removed, {len(added)} added"):
+        st.markdown(
+            f"**Removed ({len(removed)}):** {len(q_removed)} question columns "
+            f"(`{q_removed[0]}` ... `{q_removed[-1]}`), plus "
+            + ", ".join(f"`{c}`" for c in other_removed) + "."
+            if q_removed else
+            f"**Removed ({len(removed)}):** " + ", ".join(f"`{c}`" for c in removed) + "."
+        )
+        st.markdown(f"**Added ({len(added)}):** "
+                    + ", ".join(f"`{c}`" for c in added) + ".")
+        st.caption("Columns kept under the same name may still have been changed, "
+                   "e.g. `education`, `currcountry`, `type` and `Eng_little`.")
 
     return data
 
@@ -1468,3 +1508,63 @@ data = show_data_cleaning(
     raw_data, source_name,
     save_path=ANALYSIS_PATH if uploaded_file is None else None,
 )
+
+
+# ---------------------------------------------------------------------------
+# Data summary: describe the cleaned data, show it, and keep it as text so
+# it can be sent to Claude
+# ---------------------------------------------------------------------------
+# If a different file is loaded, clear the old AI answer so it is regenerated.
+if st.session_state.get("source_name") != source_name:
+    st.session_state.source_name = source_name
+    st.session_state.overview = None
+
+st.header("Data Summary")
+
+st.subheader("Data Preview")
+st.dataframe(data.head())
+
+summary = f"""
+Dataset shape:
+{data.shape}
+
+Columns:
+{data.dtypes}
+
+Missing Values:
+{data.isnull().sum()}
+
+Basic statistics:
+{data.describe(include='all').transpose().to_string()}
+"""
+
+st.write(data.describe(include="all").transpose())
+
+
+# ---------------------------------------------------------------------------
+# AI overview: Claude reviews the summary. The answer is kept in
+# st.session_state so it is only requested once per session.
+# ---------------------------------------------------------------------------
+if "overview" not in st.session_state:
+    st.session_state.overview = None
+
+if st.session_state.overview is None:
+
+    prompt = f"""
+    You are a data analyst.
+
+    Analyze the following dataset summary and give:
+    1. Data quality assessment
+    2. Key insights
+    3. Possible use cases
+    4. Risks or issues
+
+    Dataset:
+    {summary}
+    """
+    with st.spinner("Claude is analyzing the dataset..."):
+        st.session_state.overview = ask_claude(prompt)
+
+
+st.subheader("AI Analysis Overview")
+st.write(st.session_state.overview)
