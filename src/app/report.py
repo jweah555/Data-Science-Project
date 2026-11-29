@@ -1,3 +1,4 @@
+import json
 import os
 
 import streamlit as st
@@ -1518,6 +1519,8 @@ data = show_data_cleaning(
 if st.session_state.get("source_name") != source_name:
     st.session_state.source_name = source_name
     st.session_state.overview = None
+    st.session_state.EDA_figure = None
+    st.session_state.EDA_figure_code = None
 
 st.header("Data Summary")
 
@@ -1568,3 +1571,275 @@ if st.session_state.overview is None:
 
 st.subheader("AI Analysis Overview")
 st.write(st.session_state.overview)
+
+
+# ---------------------------------------------------------------------------
+# EDA: Claude suggests plots that answer the research questions, returned as
+# JSON (plot_type, columns, reason). Kept in st.session_state like the overview.
+# ---------------------------------------------------------------------------
+st.header("Exploratory Data Analysis")
+
+if "EDA_figure" not in st.session_state:
+    st.session_state.EDA_figure = None
+
+if st.session_state.EDA_figure is None:
+
+    prompt = f"""
+    You are a senior data scientist.
+
+    Dataset Summary:
+
+    {summary}
+
+    The data has already been cleaned, so I do not need any cleaning suggestions.
+
+    My research questions are the following:
+
+    1. Starting age: Does the age you started learning English affect your grammar score, and if so, does it create a noticeable gap in scores?
+    2. Immersion: Do non-native participants who experienced immersion score better than non-native participants who did not?
+    3. Speaker groups: How do the speaker groups (native, late learners and foreign speakers) compare?
+    4. Native language: Does your native language matter? Do people whose native language is similar to English typically score better?
+    5. Number of languages: Does speaking a lot of languages make your English better or worse? For non-natives, how do monolingual learners compare to bilingual or trilingual learners in terms of scores?
+    6. Country: Does your country of birth, or the country where you grew up, affect your score?
+    7. Education: Does education matter? Do more educated participants score better or worse?
+    8. Amount of English practice: Is there a point of diminishing returns in time spent learning the language? Basically, how do the little, some and a lot groups compare in terms of score? Do participants in the a lot group score much higher?
+    9. Ebonics: How do Ebonics-speaking participants score compared to non-Ebonics speakers, considering the test is not designed for Ebonics speakers?
+    10. Time of the test: Does the time a participant took the test have a noticeable effect on scores, overall or within groups?
+
+    Please return a JSON object describing which EDA plots should be generated to answer these questions.
+
+    Always include one correlation heatmap of the numeric variables, to show the general correlation between variables.
+
+    For each plot, include:
+    - plot_type
+    - columns
+    - reason
+
+    Only return JSON
+    """
+    with st.spinner("Claude is suggesting plots..."):
+        st.session_state.EDA_figure = ask_claude(prompt)
+
+st.subheader("AI Suggested Plot")
+st.write(st.session_state.EDA_figure)
+
+
+# ---------------------------------------------------------------------------
+# Chosen plots: 7 of Claude's suggestions, picked so each one answers a
+# different research question with a different chart, using only columns
+# the cleaned data already has
+# ---------------------------------------------------------------------------
+EDA_PLOTS = [
+    {"plot_type": "heatmap",
+     "columns": ["numeric columns"],
+     "reason": "General overview: which variables move with the grammar score, "
+               "and which overlap with each other."},
+    {"plot_type": "scatterplot",
+     "columns": ["Eng_start", "elogit"],
+     "reason": "Q1: Does the age you started learning English affect your score, "
+               "and is there a noticeable gap? Learners only."},
+    {"plot_type": "violinplot",
+     "columns": ["speaker_cat", "elogit"],
+     "reason": "Q3: How do native speakers, late learners and foreign speakers compare?"},
+    {"plot_type": "pointplot",
+     "columns": ["Eng_little", "elogit"],
+     "reason": "Q8: How do little, some and a lot of immersion compare, and is "
+               "there a point of diminishing returns? Learners only."},
+    {"plot_type": "boxplot",
+     "columns": ["education", "elogit", "speaker_cat"],
+     "reason": "Q7: Do more educated participants score better or worse?"},
+    {"plot_type": "barplot",
+     "columns": ["language_1", "elogit"],
+     "reason": "Q4: Does your native language matter? Learners only, the 20 most "
+               "common languages."},
+    {"plot_type": "boxplot",
+     "columns": ["Ebonics", "elogit"],
+     "reason": "Q9: How do Ebonics speakers score compared to non-Ebonics speakers? "
+               "Native speakers only."},
+]
+
+
+# ---------------------------------------------------------------------------
+# AI plot code: Claude writes code for the chosen plots. It is shown on the
+# page but not run; the plots below are built by hand from the same list.
+# ---------------------------------------------------------------------------
+if "EDA_figure_code" not in st.session_state:
+    st.session_state.EDA_figure_code = None
+
+if st.session_state.EDA_figure_code is None:
+    prompt = f"""
+        You are an expert Python data visualization assistant.
+
+        Dataset Summary:
+
+        {summary}
+
+        Write clear, executable Python code using Matplotlib and Seaborn to create one figure for each plot in the JSON specification.
+
+        I will provide:
+        1. A pandas DataFrame named `data`
+        2. A JSON specification describing the {len(EDA_PLOTS)} plots
+
+        Requirements:
+        - Use `matplotlib.pyplot` and `seaborn`.
+        - Create one figure for each plot.
+        - Use only columns that exist in `data`. Do not invent column names or data.
+        - If a required column or setting is missing or invalid, add a short Python comment identifying the issue and use a reasonable fallback.
+
+        <json_specification>
+        {json.dumps(EDA_PLOTS, indent=2)}
+        </json_specification>
+    """
+    with st.spinner("Claude is writing plot code..."):
+        st.session_state.EDA_figure_code = ask_claude(prompt)
+
+st.subheader("AI Suggested Plot code")
+st.write(st.session_state.EDA_figure_code)
+
+
+# ---------------------------------------------------------------------------
+# Data visualization: the chosen plots, built by hand (safer than running
+# AI code). Each plot checks its columns first and explains if any are missing.
+# ---------------------------------------------------------------------------
+st.subheader("Data Visualization")
+
+learners = data[data["speaker_cat"] != "native"] if "speaker_cat" in data.columns else data
+speaker_order = ([c for c in ["native", "late", "foreign"] if c in data["speaker_cat"].unique()]
+                 if "speaker_cat" in data.columns else None)
+
+
+def has_columns(*columns):
+    """Show a warning and return False if any column is missing from data."""
+    missing = [c for c in columns if c not in data.columns]
+    if missing:
+        st.warning("Columns not found: " + ", ".join(f"`{c}`" for c in missing))
+    return not missing
+
+
+def show_plot(number, title):
+    """Write a plot's heading and its reason from EDA_PLOTS."""
+    st.markdown(f"**{number}. {title}**")
+    st.caption(EDA_PLOTS[number - 1]["reason"])
+
+
+# --- Plot 1: correlation heatmap ---------------------------------------------
+show_plot(1, "Correlation between numeric variables")
+numeric = data.select_dtypes("number").drop(columns=["id"], errors="ignore")
+if numeric.shape[1] >= 2:
+    fig, ax = plt.subplots(figsize=(12, 10))
+    sns.heatmap(numeric.astype(float).corr(), annot=True, fmt=".2f",
+                cmap="coolwarm", vmin=-1, vmax=1, square=True, ax=ax)
+    ax.set_title("Correlation Heatmap")
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+    st.caption("Blank immersion values (not asked) are left out of each pair, "
+               "not counted as 0. The blank squares between `asked_immersion` and "
+               "the immersion columns are expected: everyone with an immersion "
+               "value has `asked_immersion` = 1, so there is no variation to correlate.")
+else:
+    st.warning("Not enough numeric columns for a heatmap.")
+
+# --- Plot 2: starting age vs. score -----------------------------------------
+show_plot(2, "Starting age vs. grammar score")
+if has_columns("Eng_start", "elogit", "speaker_cat"):
+    fig, ax = plt.subplots(figsize=(12, 6))
+    sns.scatterplot(x="Eng_start", y="elogit", data=learners, ax=ax,
+                    alpha=0.05, s=10, color="gray", label="Participants")
+    by_age = learners.groupby("Eng_start")["elogit"].agg(["mean", "size"])
+    by_age = by_age[by_age["size"] >= 30]
+    ax.plot(by_age.index, by_age["mean"], color="crimson", linewidth=2.5,
+            label="Average score (ages with 30+ people)")
+    ax.set_title("Grammar Score by Age Started Learning English (learners)")
+    ax.set_xlabel("Age started learning English (Eng_start)")
+    ax.set_ylabel("Grammar score (elogit)")
+    ax.legend()
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+
+# --- Plot 3: speaker groups -------------------------------------------------
+show_plot(3, "Scores by speaker group")
+if has_columns("speaker_cat", "elogit"):
+    fig, ax = plt.subplots(figsize=(10, 6))
+    sns.violinplot(x="speaker_cat", y="elogit", data=data, order=speaker_order,
+                   ax=ax, cut=0)
+    ax.set_title("Grammar Score Distribution by Speaker Group")
+    ax.set_xlabel("Speaker group (speaker_cat)")
+    ax.set_ylabel("Grammar score (elogit)")
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+
+# --- Plot 4: amount of immersion --------------------------------------------
+show_plot(4, "Little, some and a lot of immersion")
+if has_columns("Eng_little", "elogit", "speaker_cat"):
+    immersion_order = ["little", "some", "lot"]
+    immersion = learners[learners["Eng_little"].isin(immersion_order)]
+    fig, ax = plt.subplots(figsize=(10, 6))
+    sns.pointplot(x="Eng_little", y="elogit", data=immersion,
+                  order=immersion_order, errorbar=("ci", 95), ax=ax)
+    ax.set_title("Average Grammar Score by Amount of Immersion (learners)")
+    ax.set_xlabel("Time spent in an English-speaking country (Eng_little)")
+    ax.set_ylabel("Average grammar score (elogit), 95% CI")
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+    counts = immersion["Eng_little"].value_counts().reindex(immersion_order)
+    st.caption("People per group: " + ", ".join(
+        f"{g} {n:,}" for g, n in counts.items()) + ". Natives (`monoeng`, "
+        "`bileng`) and `unclassified` learners are left out.")
+
+# --- Plot 5: education ------------------------------------------------------
+show_plot(5, "Scores by education level")
+if has_columns("education", "elogit", "speaker_cat"):
+    fig, ax = plt.subplots(figsize=(14, 6))
+    sns.boxplot(x="education", y="elogit", hue="speaker_cat", data=data,
+                hue_order=speaker_order, fliersize=1, ax=ax)
+    ax.set_title("Grammar Score by Education Level and Speaker Group")
+    ax.set_xlabel("Education")
+    ax.set_ylabel("Grammar score (elogit)")
+    ax.legend(title="Speaker group")
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+
+# --- Plot 6: native language ------------------------------------------------
+show_plot(6, "Scores by native language")
+if has_columns("language_1", "elogit", "speaker_cat"):
+    real_languages = learners[~learners["language_1"].isin(["Unknown", "Other", "English"])]
+    top_languages = real_languages["language_1"].value_counts().head(20)
+    language_data = real_languages[real_languages["language_1"].isin(top_languages.index)]
+    by_language = (language_data.groupby("language_1")["elogit"].mean()
+                   .sort_values(ascending=False))
+    fig, ax = plt.subplots(figsize=(10, 9))
+    sns.barplot(y="language_1", x="elogit", data=language_data,
+                order=by_language.index, errorbar=("ci", 95), ax=ax)
+    ax.set_yticks(range(len(by_language)))
+    ax.set_yticklabels([f"{lang} (n={top_languages[lang]:,})" for lang in by_language.index])
+    ax.set_title("Average Grammar Score by Native Language (learners, 20 most common)")
+    ax.set_xlabel("Average grammar score (elogit), 95% CI")
+    ax.set_ylabel("Native language (language_1)")
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+    st.caption("`language_1` is the first native language alphabetically. "
+               "`Unknown`, `Other` and `English` are left out.")
+
+# --- Plot 7: Ebonics --------------------------------------------------------
+show_plot(7, "Ebonics vs. non-Ebonics speakers")
+if has_columns("Ebonics", "elogit", "speaker_cat"):
+    ebonics = data[(data["speaker_cat"] == "native") & data["Ebonics"].notna()].copy()
+    ebonics["Ebonics"] = ebonics["Ebonics"].map({0: "No", 1: "Yes"})
+    fig, ax = plt.subplots(figsize=(8, 6))
+    sns.boxplot(x="Ebonics", y="elogit", data=ebonics, order=["No", "Yes"],
+                fliersize=1, ax=ax)
+    ax.set_title("Grammar Score by Ebonics (native speakers)")
+    ax.set_xlabel("Speaks Ebonics")
+    ax.set_ylabel("Grammar score (elogit)")
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+    counts = ebonics["Ebonics"].value_counts()
+    st.caption(f"No: {counts.get('No', 0):,} people, Yes: {counts.get('Yes', 0):,} people. "
+               "The Yes group is small, so treat this comparison with caution.")
