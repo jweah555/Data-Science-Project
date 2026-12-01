@@ -50,7 +50,7 @@ data/                     # dataset (data.csv is downloaded separately, see belo
 src/app/report.py         # the Streamlit report
 src/app/helpers.py        # load_data() and prepare_for_model()
 figures/                  # all 11 report charts as PDFs (6 EDA, 5 model)
-report/                   # exported report, extra EDA charts and presentation slides
+report/                   # PDF summary report and extra EDA charts
 .streamlit/secrets.toml   # your API key (not committed)
 ```
 
