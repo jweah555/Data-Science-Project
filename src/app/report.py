@@ -1,13 +1,30 @@
+import base64
+import io
 import json
 import os
 
 import streamlit as st
+import numpy as np
 import pandas as pd
 
 import matplotlib.pyplot as plt
 import seaborn as sns
+from scipy import stats
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+from pydantic import BaseModel, Field
 
-import anthropic
+from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import HumanMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+
+from helpers import prepare_for_model
 
 
 MODEL = "claude-opus-5-5"
@@ -28,23 +45,43 @@ if not api_key or "PASTE-YOUR-KEY" in api_key:
     )
     st.stop()
 
-client = anthropic.Anthropic(api_key=api_key)
+# ---------------------------------------------------------------------------
+# LLM: Claude through LangChain (ChatAnthropic) + the Anthropic API.
+# Every AI call in this app goes through ask_claude(), which uses llm.invoke().
+# ---------------------------------------------------------------------------
+llm = ChatAnthropic(
+    model=MODEL,
+    api_key=api_key,
+    max_tokens=16000,
+    effort="medium",
+    # If Claude declines a request, retry it on a fallback model automatically.
+    betas=["server-side-fallback-2026-07-01"],
+    model_kwargs={"fallbacks": "default"},
+)
 
 
 def ask_claude(prompt):
-    """Send one prompt to Claude and return the text of its answer."""
-    response = client.beta.messages.create(
-        model=MODEL,
-        max_tokens=16000,
-        output_config={"effort": "medium"},
-        # If Claude declines a request, retry it on a fallback model automatically.
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",
-        messages=[{"role": "user", "content": prompt}],
-    )
-    if response.stop_reason == "refusal":
+    """Send one prompt to Claude through LangChain and return the text of its answer."""
+    response = llm.invoke(prompt)
+    if response.response_metadata.get("stop_reason") == "refusal":
         return "Claude declined to answer this request."
-    return "".join(block.text for block in response.content if block.type == "text")
+    return str(response.text)
+
+
+def ask_claude_many(prompts):
+    """Send several prompts to Claude through LangChain at once (llm.batch)."""
+    responses = llm.batch(prompts, config={"max_concurrency": 3})
+    return ["Claude declined to answer this request."
+            if r.response_metadata.get("stop_reason") == "refusal" else str(r.text)
+            for r in responses]
+
+
+def figure_to_image(fig):
+    """Turn a matplotlib figure into a base64 PNG that LangChain can send to Claude."""
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format="png", dpi=80, bbox_inches="tight")
+    return {"type": "image", "base64": base64.b64encode(buffer.getvalue()).decode(),
+            "mime_type": "image/png"}
 
 
 #----
@@ -396,17 +433,47 @@ def normalize_type(df):
 
 
 # ---------------------------------------------------------------------------
-# Cap Lived_Eng_per: it is a share of time (0 to 1), so values above 1 are
-# capped. They come from people reporting more years in an English-speaking
-# country than years since they started learning English.
+# Fix Lived_Eng_per: it is a share of time (0 to 1).
+#  - The original researchers' script (processing.R) blanked every value
+#    above 1.1, so some participants who WERE asked have a blank share.
+#    Recalculate it for them from Eng_country_yrs / (age - Eng_start).
+#  - People who started learning this year (age == Eng_start) have 0 years
+#    to divide by: 1.0 if they lived in an English-speaking country, else 0.
+#  - Cap every value at 1.0. Values above 1 come from people reporting more
+#    years in an English-speaking country than years since they started learning.
 # ---------------------------------------------------------------------------
 LIVED_ENG_PER_CAP = 1.0
 
 
+def lived_share_to_recalculate(df):
+    """True for asked participants whose share is blank but can be recalculated."""
+    return (df["asked_immersion"].eq(1) & df["Lived_Eng_per"].isna()
+            & df["Eng_country_yrs"].notna())
+
+
+LOT_SHARE = 0.9  # processing.R: "lot" = Lived_Eng_per > 0.9 and Eng_start > 0
+
+
+def now_lot(df, recalculated):
+    """Recalculated rows that meet the "lot" rule and are still unclassified."""
+    return (recalculated & (df["Lived_Eng_per"] > LOT_SHARE) & (df["Eng_start"] > 0)
+            & df["Eng_little"].eq("unclassified"))
+
+
 @st.cache_data
-def cap_lived_eng_per(df):
+def fix_lived_eng_per(df):
     s = df.copy()
+    blank = lived_share_to_recalculate(s)
+    years_learning = s["age"] - s["Eng_start"]
+    share = (s["Eng_country_yrs"] / years_learning.where(years_learning > 0)).where(
+        years_learning > 0, (s["Eng_country_yrs"] > 0).astype(float))
+    s.loc[blank, "Lived_Eng_per"] = share[blank]
     s["Lived_Eng_per"] = s["Lived_Eng_per"].clip(upper=LIVED_ENG_PER_CAP)
+
+    # Their Eng_little was "unclassified" only because the share was blank.
+    # Apply the researchers' own "lot" rule (over 90% of learning time
+    # immersed, learner) to the recalculated shares.
+    s.loc[now_lot(s, blank), "Eng_little"] = "lot"
     return s
 
 
@@ -604,7 +671,7 @@ def show_data_cleaning(raw_data, source_name, save_path):
     languages_split = split_languages(countries_grouped)
     regions_fixed = normalize_regions(languages_split)
     type_fixed = normalize_type(regions_fixed)
-    lived_capped = cap_lived_eng_per(type_fixed)
+    lived_capped = fix_lived_eng_per(type_fixed)
     rare_grouped = group_rare_languages_regions(lived_capped)
     data = fill_unknown(rare_grouped)
 
@@ -697,6 +764,7 @@ The `id` column is also stored as a decimal (for example `174757.0`).
         .value_counts(dropna=False)
         .rename("Participants")
         .reset_index()
+        .query("Participants > 0")  # drop pairings that never happen (category columns list every level)
         .sort_values(["New level", "Participants"], ascending=[True, False])
     )
     st.dataframe(mapping, hide_index=True)
@@ -829,8 +897,8 @@ The `id` column is also stored as a decimal (for example `174757.0`).
     st.caption(
         "Any model that uses the immersion columns should include `asked_immersion` "
         f"as an input too. Note: {lived_mismatch:,} participants were asked but "
-        "still have a blank `Lived_Eng_per`, so `asked_immersion` follows "
-        "`Eng_country_yrs`, not `Lived_Eng_per`."
+        "still have a blank `Lived_Eng_per` (Step 16 recalculates it), so "
+        "`asked_immersion` follows `Eng_country_yrs`, not `Lived_Eng_per`."
     )
 
     # --- Step 9b: Eng_little missing values -------------------------------
@@ -1084,6 +1152,23 @@ The `id` column is also stored as a decimal (for example `174757.0`).
         "shows the full number."
     )
 
+    nat_cols = LANGUAGE_COLUMNS["natlangs"]
+    english_not_first = (languages_split[nat_cols].eq("English").any(axis=1)
+                         & languages_split["language_1"].ne("English"))
+    st.markdown(
+        "**Limitation: `language_1` is not always a person's main language.** Because "
+        "the languages are sorted alphabetically, a participant who lists \"Cantonese, "
+        "English\" gets `language_1` = Cantonese. "
+        f"**{english_not_first.sum():,}** participants ({english_not_first.mean():.1%}) "
+        "list English as a native language but have another language in `language_1`, "
+        "mostly native speakers who also speak Cantonese, Dutch, Afrikaans or Arabic. "
+        "This was tested by moving English to the front for these participants: "
+        "**it does not have a large effect on the results.** The native-language "
+        "chart keeps the same ranking (only Dutch, Danish, Cantonese and Czech shift, by "
+        "0.015 or less), and both models' test R² change by less than 0.001. "
+        "It is left as a known limitation."
+    )
+
     st.write("Example rows (the `natlangs` and `primelangs` text is shown from "
              "before this step, since those columns are now dropped):")
     example_rows = pd.concat(
@@ -1235,30 +1320,86 @@ language for late learners, or one country of residence for native speakers.
         f"`type` now has **{type_fixed['type'].nunique()}** values, including `unassigned`."
     )
 
-    # --- Step 16: cap Lived_Eng_per ---------------------------------------
-    st.subheader("Step 16: Cap Lived_Eng_per at 1.0")
+    # --- Step 16: fix Lived_Eng_per ---------------------------------------
+    st.subheader("Step 16: Fix Lived_Eng_per (recalculate blanks, cap at 1.0) and Eng_little")
     lived_before = type_fixed["Lived_Eng_per"]
     over_cap = lived_before > LIVED_ENG_PER_CAP
+    recalculated = lived_share_to_recalculate(type_fixed)
+    zero_years = recalculated & (type_fixed["age"] == type_fixed["Eng_start"])
     st.write(
         "`Lived_Eng_per` is the share of a participant's English-learning years "
-        "spent living in an English-speaking country, so it should run from 0 "
-        f"(never) to 1 (the whole time). **{over_cap.sum():,}** participants have a "
-        f"value above 1, up to **{lived_before.max():.2f}**, which is impossible "
-        "for a share of time. These values are capped at 1.0."
+        "spent living in an English-speaking country, calculated as "
+        "`Eng_country_yrs ÷ (age − Eng_start)`. It should run from 0 (never) to 1 "
+        "(the whole time). Two things were wrong with it:"
     )
-    st.code(f'df["Lived_Eng_per"] = df["Lived_Eng_per"].clip(upper={LIVED_ENG_PER_CAP})',
-            language="python")
     st.markdown(
-        "**Why values go above 1:** `Lived_Eng_per` is calculated as "
-        "`Eng_country_yrs ÷ (age − Eng_start)`, meaning years in an English-speaking "
-        "country divided by years since starting English. These participants "
-        "reported more years in the country than years since they started learning "
-        "English, most likely by counting time they lived there before they began "
-        "learning. They were immersed for their whole learning period, so 1.0 is "
-        "the honest value. `clip(upper=1.0)` changes only values above 1.0, and "
-        "leaves every other value, including blanks, as it was."
+        f"1. **{recalculated.sum():,} participants were asked about immersion but have "
+        "a blank share.** The original researchers' script (`processing.R`) blanked "
+        "every share above 1.1. These are mostly people who reported more years in an "
+        "English-speaking country than years since they started learning, meaning they "
+        "were the **most** immersed. Left blank, models would fill them with 0 "
+        "(\"no immersion\"), the opposite of the truth. Their share is recalculated "
+        f"from their own answers. {zero_years.sum():,} of them started learning English "
+        "the same year they took the quiz (0 years to divide by), so they get 1.0 if they "
+        "lived in an English-speaking country and 0 if not.\n"
+        f"2. **{over_cap.sum():,} participants have a share above 1**, up to "
+        f"**{lived_before.max():.2f}**, which is impossible for a share of time."
+    )
+    st.code(
+        'blank = (df["asked_immersion"].eq(1) & df["Lived_Eng_per"].isna()\n'
+        '         & df["Eng_country_yrs"].notna())\n'
+        'years_learning = df["age"] - df["Eng_start"]\n'
+        'share = (df["Eng_country_yrs"] / years_learning.where(years_learning > 0)).where(\n'
+        '    years_learning > 0, (df["Eng_country_yrs"] > 0).astype(float))\n'
+        'df.loc[blank, "Lived_Eng_per"] = share[blank]\n'
+        f'df["Lived_Eng_per"] = df["Lived_Eng_per"].clip(upper={LIVED_ENG_PER_CAP})',
+        language="python",
+    )
+    st.markdown(
+        "**Why values go above 1:** these participants reported more years in the "
+        "country than years since they started learning English, most likely by "
+        "counting time they lived there before they began learning. They were "
+        "immersed for their whole learning period, so 1.0 is the honest value. "
+        "`clip(upper=1.0)` changes only values above 1.0. Blanks for people who were "
+        "**not asked** stay blank."
     )
 
+    st.write("Recalculated shares (first 5 rows):")
+    filled_example = type_fixed.loc[recalculated, ["age", "Eng_start", "Eng_country_yrs",
+                                                   "Lived_Eng_per"]].head(5)
+    filled_example = filled_example.rename(columns={"Lived_Eng_per": "Lived_Eng_per before"})
+    filled_example["age − Eng_start"] = filled_example["age"] - filled_example["Eng_start"]
+    filled_example["Lived_Eng_per after"] = lived_capped.loc[filled_example.index, "Lived_Eng_per"]
+    st.dataframe(filled_example[["age", "Eng_start", "age − Eng_start", "Eng_country_yrs",
+                                 "Lived_Eng_per before", "Lived_Eng_per after"]],
+                 hide_index=True)
+    st.caption(
+        f"Of the {recalculated.sum():,} recalculated: "
+        f"{int((lived_capped.loc[recalculated, 'Lived_Eng_per'] == 1).sum()):,} became 1.0 "
+        f"and {int((lived_capped.loc[recalculated, 'Lived_Eng_per'] == 0).sum()):,} became 0. "
+        "The table below shows how their `Eng_little` group changes."
+    )
+
+    st.markdown(
+        "**Updating `Eng_little`.** These participants were \"unclassified\" in Step 9b "
+        "only because their share was blank. The original researchers label a learner "
+        f"**\"lot\"** when more than {LOT_SHARE:.0%} of their learning time was spent in "
+        "an English-speaking country, so recalculated learners who now meet that rule "
+        "are relabeled \"lot\"."
+    )
+    st.code(
+        'lot = (blank & (df["Lived_Eng_per"] > 0.9) & (df["Eng_start"] > 0)\n'
+        '       & df["Eng_little"].eq("unclassified"))\n'
+        'df.loc[lot, "Eng_little"] = "lot"',
+        language="python",
+    )
+    order = ["little", "some", "lot", "unclassified", "monoeng", "bileng"]
+    st.dataframe(pd.DataFrame({
+        "Before": type_fixed["Eng_little"].value_counts(),
+        "After": lived_capped["Eng_little"].value_counts(),
+    }).reindex([g for g in order if g in type_fixed["Eng_little"].unique()]).fillna(0).astype(int))
+
+    st.write("Capped shares (first 5 rows):")
     example = type_fixed.loc[over_cap, ["age", "Eng_start", "Eng_country_yrs",
                                         "Lived_Eng_per"]].head(5)
     example = example.rename(columns={"Lived_Eng_per": "Lived_Eng_per before"})
@@ -1274,8 +1415,8 @@ language for late learners, or one country of residence for native speakers.
     }).round(3).T)
     st.caption(
         "Step 9b used `Lived_Eng_per` between 0.1 and 0.9 to label Eng_little "
-        "\"some\". Values above 1 were outside that range before and are still "
-        "outside it after capping, so the cap does not change Step 9b."
+        "\"some\". Capped and recalculated values are 0 or 1.0, outside that range, "
+        "so no \"some\" labels change; only \"unclassified\" learners move to \"lot\"."
     )
 
     # --- Step 17: rare languages and regions -----------------------------
@@ -1521,6 +1662,10 @@ if st.session_state.get("source_name") != source_name:
     st.session_state.overview = None
     st.session_state.EDA_figure = None
     st.session_state.EDA_figure_code = None
+    st.session_state.stats_interpretation = None
+    st.session_state.ml_interpretation = None
+    st.session_state.rf_interpretation = None
+    st.session_state.eda_summaries = None
 
 st.header("Data Summary")
 
@@ -1541,7 +1686,7 @@ Basic statistics:
 {data.describe(include='all').transpose().to_string()}
 """
 
-st.write(data.describe(include="all").transpose())
+st.dataframe(data.describe(include="all").transpose().astype(str))
 
 
 # ---------------------------------------------------------------------------
@@ -1625,7 +1770,7 @@ st.write(st.session_state.EDA_figure)
 
 
 # ---------------------------------------------------------------------------
-# Chosen plots: 7 of Claude's suggestions, picked so each one answers a
+# Chosen plots: 6 of Claude's suggestions, picked so each one answers a
 # different research question with a different chart, using only columns
 # the cleaned data already has
 # ---------------------------------------------------------------------------
@@ -1652,10 +1797,6 @@ EDA_PLOTS = [
      "columns": ["language_1", "elogit"],
      "reason": "Q4: Does your native language matter? Learners only, the 20 most "
                "common languages."},
-    {"plot_type": "boxplot",
-     "columns": ["Ebonics", "elogit"],
-     "reason": "Q9: How do Ebonics speakers score compared to non-Ebonics speakers? "
-               "Native speakers only."},
 ]
 
 
@@ -1700,6 +1841,9 @@ st.write(st.session_state.EDA_figure_code)
 # ---------------------------------------------------------------------------
 # Data visualization: the chosen plots, built by hand (safer than running
 # AI code). Each plot checks its columns first and explains if any are missing.
+# Every figure is built first, then Claude writes a 1-2 sentence summary of
+# each one through LangChain (all in one batch), and the plots are shown
+# with their summaries underneath.
 # ---------------------------------------------------------------------------
 st.subheader("Data Visualization")
 
@@ -1707,42 +1851,42 @@ learners = data[data["speaker_cat"] != "native"] if "speaker_cat" in data.column
 speaker_order = ([c for c in ["native", "late", "foreign"] if c in data["speaker_cat"].unique()]
                  if "speaker_cat" in data.columns else None)
 
+eda_figures = []  # one entry per plot: its number, title, figure, caption and numbers
 
-def has_columns(*columns):
-    """Show a warning and return False if any column is missing from data."""
+
+def add_plot(number, title, columns, build):
+    """Build one plot if its columns exist. build() returns (fig, caption, facts)."""
     missing = [c for c in columns if c not in data.columns]
-    if missing:
-        st.warning("Columns not found: " + ", ".join(f"`{c}`" for c in missing))
-    return not missing
-
-
-def show_plot(number, title):
-    """Write a plot's heading and its reason from EDA_PLOTS."""
-    st.markdown(f"**{number}. {title}**")
-    st.caption(EDA_PLOTS[number - 1]["reason"])
+    entry = {"number": number, "title": title, "missing": missing, "fig": None}
+    if not missing:
+        entry["fig"], entry["caption"], entry["facts"] = build()
+    eda_figures.append(entry)
 
 
 # --- Plot 1: correlation heatmap ---------------------------------------------
-show_plot(1, "Correlation between numeric variables")
-numeric = data.select_dtypes("number").drop(columns=["id"], errors="ignore")
-if numeric.shape[1] >= 2:
+def build_heatmap():
+    numeric = data.select_dtypes("number").drop(columns=["id"], errors="ignore").astype(float)
+    corr = numeric.corr()
     fig, ax = plt.subplots(figsize=(12, 10))
-    sns.heatmap(numeric.astype(float).corr(), annot=True, fmt=".2f",
-                cmap="coolwarm", vmin=-1, vmax=1, square=True, ax=ax)
+    sns.heatmap(corr, annot=True, fmt=".2f", cmap="coolwarm", vmin=-1, vmax=1, square=True, ax=ax)
     ax.set_title("Correlation Heatmap")
     plt.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-    st.caption("Blank immersion values (not asked) are left out of each pair, "
-               "not counted as 0. The blank squares between `asked_immersion` and "
-               "the immersion columns are expected: everyone with an immersion "
-               "value has `asked_immersion` = 1, so there is no variation to correlate.")
-else:
-    st.warning("Not enough numeric columns for a heatmap.")
+    with_score = corr["elogit"].drop(["elogit", "correct"], errors="ignore").dropna()
+    facts = ("Correlation of each numeric column with elogit, strongest first:\n"
+             + with_score.reindex(with_score.abs().sort_values(ascending=False).index)
+             .round(2).to_string())
+    caption = ("Blank immersion values (not asked) are left out of each pair, not counted as 0. "
+               "The blank squares between `asked_immersion` and the immersion columns are "
+               "expected: everyone with an immersion value has `asked_immersion` = 1, so there "
+               "is no variation to correlate.")
+    return fig, caption, facts
+
+
+add_plot(1, "Correlation between numeric variables", ["elogit"], build_heatmap)
+
 
 # --- Plot 2: starting age vs. score -----------------------------------------
-show_plot(2, "Starting age vs. grammar score")
-if has_columns("Eng_start", "elogit", "speaker_cat"):
+def build_starting_age():
     fig, ax = plt.subplots(figsize=(12, 6))
     sns.scatterplot(x="Eng_start", y="elogit", data=learners, ax=ax,
                     alpha=0.05, s=10, color="gray", label="Participants")
@@ -1755,25 +1899,40 @@ if has_columns("Eng_start", "elogit", "speaker_cat"):
     ax.set_ylabel("Grammar score (elogit)")
     ax.legend()
     plt.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
+    facts = ("Average elogit and number of learners at each starting age (ages with 30+ "
+             "learners):\n" + by_age.round(3).to_string())
+    return fig, None, facts
+
+
+add_plot(2, "Starting age vs. grammar score", ["Eng_start", "elogit", "speaker_cat"],
+         build_starting_age)
+
 
 # --- Plot 3: speaker groups -------------------------------------------------
-show_plot(3, "Scores by speaker group")
-if has_columns("speaker_cat", "elogit"):
+def build_speaker_groups():
     fig, ax = plt.subplots(figsize=(10, 6))
-    sns.violinplot(x="speaker_cat", y="elogit", data=data, order=speaker_order,
-                   ax=ax, cut=0)
+    sns.violinplot(x="speaker_cat", y="elogit", data=data, order=speaker_order, ax=ax, cut=0)
     ax.set_title("Grammar Score Distribution by Speaker Group")
     ax.set_xlabel("Speaker group (speaker_cat)")
     ax.set_ylabel("Grammar score (elogit)")
     plt.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
+    groups = data.groupby("speaker_cat")["elogit"].agg(["mean", "median", "std", "size"])
+    facts = "elogit by speaker group:\n" + groups.reindex(speaker_order).round(3).to_string()
+    if {"Eng_country_yrs", "Eng_start"} <= set(data.columns):
+        background = (data.groupby("speaker_cat")[["Eng_start", "Eng_country_yrs"]].mean()
+                      .reindex(speaker_order).round(1))
+        facts += ("\n\nBackground of each group (averages; Eng_country_yrs counts only people "
+                  "asked):\n" + background.to_string()
+                  + "\nForeign speakers spent far more years in an English-speaking country "
+                  "than late learners, so foreign speakers are the more immersed learner group.")
+    return fig, None, facts
+
+
+add_plot(3, "Scores by speaker group", ["speaker_cat", "elogit"], build_speaker_groups)
+
 
 # --- Plot 4: amount of immersion --------------------------------------------
-show_plot(4, "Little, some and a lot of immersion")
-if has_columns("Eng_little", "elogit", "speaker_cat"):
+def build_immersion():
     immersion_order = ["little", "some", "lot"]
     immersion = learners[learners["Eng_little"].isin(immersion_order)]
     fig, ax = plt.subplots(figsize=(10, 6))
@@ -1783,16 +1942,46 @@ if has_columns("Eng_little", "elogit", "speaker_cat"):
     ax.set_xlabel("Time spent in an English-speaking country (Eng_little)")
     ax.set_ylabel("Average grammar score (elogit), 95% CI")
     plt.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-    counts = immersion["Eng_little"].value_counts().reindex(immersion_order)
-    st.caption("People per group: " + ", ".join(
-        f"{g} {n:,}" for g, n in counts.items()) + ". Natives (`monoeng`, "
-        "`bileng`) and `unclassified` learners are left out.")
+    groups = (immersion.groupby("Eng_little")["elogit"].agg(["mean", "median", "size"])
+              .reindex(immersion_order))
+    caption = ("People per group: " + ", ".join(f"{g} {n:,}" for g, n in groups["size"].items())
+               + ". Natives (`monoeng`, `bileng`) and `unclassified` learners are left out. "
+               "The y-axis does not start at 0, which makes the gaps look larger.")
+    facts = "elogit by amount of immersion (learners):\n" + groups.round(3).to_string()
+
+    # The groups mix two kinds of learners: "little" is mostly late learners and "lot"
+    # mostly foreign speakers, so the combined line partly reflects who is in each group.
+    by_type = (immersion.pivot_table(index="Eng_little", columns="speaker_cat", values="elogit",
+                                     aggfunc=["mean", "size"], observed=True)
+               .reindex(immersion_order))
+    if {"foreign", "late"} <= set(immersion["speaker_cat"]):
+        mean, size = by_type["mean"], by_type["size"]
+        foreign_share = size["foreign"] / size.sum(axis=1)
+        caption += (
+            " **Who is in each group matters:** foreign speakers make up "
+            + ", ".join(f"{foreign_share[g]:.0%} of \"{g}\"" for g in immersion_order[:-1])
+            + f" and {foreign_share[immersion_order[-1]]:.0%} of \"{immersion_order[-1]}\". Split by learner type, foreign speakers keep improving ("
+            + " → ".join(f"{mean.loc[g, 'foreign']:.2f}" for g in immersion_order)
+            + "), while late learners level off ("
+            + " → ".join(f"{mean.loc[g, 'late']:.2f}" for g in immersion_order)
+            + f"; only {int(size.loc['lot', 'late']):,} late learners are in \"lot\"). "
+            "So the flattening between \"some\" and \"lot\" is partly a change in who is in "
+            "the group, not only diminishing returns."
+        )
+        facts += ("\n\nThe same averages split by learner type (mean elogit, then people):\n"
+                  + by_type.round(3).to_string()
+                  + "\nThe share of foreign speakers rises from little to lot, so the combined "
+                  "line mixes two groups: foreign speakers keep improving with immersion, while "
+                  "late learners level off. Do not call the flattening purely diminishing returns.")
+    return fig, caption, facts
+
+
+add_plot(4, "Little, some and a lot of immersion", ["Eng_little", "elogit", "speaker_cat"],
+         build_immersion)
+
 
 # --- Plot 5: education ------------------------------------------------------
-show_plot(5, "Scores by education level")
-if has_columns("education", "elogit", "speaker_cat"):
+def build_education():
     fig, ax = plt.subplots(figsize=(14, 6))
     sns.boxplot(x="education", y="elogit", hue="speaker_cat", data=data,
                 hue_order=speaker_order, fliersize=1, ax=ax)
@@ -1801,12 +1990,18 @@ if has_columns("education", "elogit", "speaker_cat"):
     ax.set_ylabel("Grammar score (elogit)")
     ax.legend(title="Speaker group")
     plt.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
+    medians = (data.pivot_table(index="education", columns="speaker_cat", values="elogit",
+                                aggfunc="median", observed=True)[speaker_order])
+    facts = "Median elogit by education level (rows) and speaker group (columns):\n" \
+            + medians.round(2).to_string()
+    return fig, None, facts
+
+
+add_plot(5, "Scores by education level", ["education", "elogit", "speaker_cat"], build_education)
+
 
 # --- Plot 6: native language ------------------------------------------------
-show_plot(6, "Scores by native language")
-if has_columns("language_1", "elogit", "speaker_cat"):
+def build_native_language():
     real_languages = learners[~learners["language_1"].isin(["Unknown", "Other", "English"])]
     top_languages = real_languages["language_1"].value_counts().head(20)
     language_data = real_languages[real_languages["language_1"].isin(top_languages.index)]
@@ -1821,25 +2016,851 @@ if has_columns("language_1", "elogit", "speaker_cat"):
     ax.set_xlabel("Average grammar score (elogit), 95% CI")
     ax.set_ylabel("Native language (language_1)")
     plt.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-    st.caption("`language_1` is the first native language alphabetically. "
-               "`Unknown`, `Other` and `English` are left out.")
+    caption = ("`language_1` is the first native language alphabetically. "
+               "`Unknown`, `Other` and `English` are left out. Limitation: about 1% of "
+               "participants list English but have another language first "
+               "alphabetically (see Step 13); a test with English listed first did not "
+               "have a large effect on this chart.")
+    facts = ("Average elogit and number of learners by native language, highest first:\n"
+             + pd.DataFrame({"mean": by_language, "learners": top_languages}).loc[by_language.index]
+             .round(3).to_string())
+    return fig, caption, facts
 
-# --- Plot 7: Ebonics --------------------------------------------------------
-show_plot(7, "Ebonics vs. non-Ebonics speakers")
-if has_columns("Ebonics", "elogit", "speaker_cat"):
-    ebonics = data[(data["speaker_cat"] == "native") & data["Ebonics"].notna()].copy()
-    ebonics["Ebonics"] = ebonics["Ebonics"].map({0: "No", 1: "Yes"})
-    fig, ax = plt.subplots(figsize=(8, 6))
-    sns.boxplot(x="Ebonics", y="elogit", data=ebonics, order=["No", "Yes"],
-                fliersize=1, ax=ax)
-    ax.set_title("Grammar Score by Ebonics (native speakers)")
-    ax.set_xlabel("Speaks Ebonics")
-    ax.set_ylabel("Grammar score (elogit)")
-    plt.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-    counts = ebonics["Ebonics"].value_counts()
-    st.caption(f"No: {counts.get('No', 0):,} people, Yes: {counts.get('Yes', 0):,} people. "
-               "The Yes group is small, so treat this comparison with caution.")
+
+add_plot(6, "Scores by native language", ["language_1", "elogit", "speaker_cat"],
+         build_native_language)
+
+
+# --- Claude summarizes every plot through LangChain (one batch) --------------
+if st.session_state.get("eda_summaries") is None:
+    requests = {}
+    for plot in eda_figures:
+        if plot["fig"] is None:
+            continue
+        prompt = (
+            "You are a senior data scientist summarizing one chart for a student data "
+            "science report. The data is a cleaned 50,000-participant sample of an online "
+            "English grammar quiz; the score is elogit (higher is better). Learners = late "
+            "+ foreign speakers.\n\n"
+            f"Chart: {plot['title']}\n"
+            f"Research question: {EDA_PLOTS[plot['number'] - 1]['reason']}\n\n"
+            f"The numbers behind the chart (use only these):\n{plot['facts']}\n\n"
+            "The chart is attached as an image. In 1 to 2 sentences (at most 45 words), "
+            "state the main finding and what it means for the research question. Plain "
+            "text only, no markdown."
+        )
+        requests[plot["number"]] = [HumanMessage(content=[
+            {"type": "text", "text": prompt}, figure_to_image(plot["fig"])])]
+    with st.spinner("Claude is summarizing each plot..."):
+        try:
+            answers = ask_claude_many(list(requests.values())) if requests else []
+            st.session_state.eda_summaries = dict(zip(requests, answers))
+        except Exception as error:
+            st.session_state.eda_summaries = {"error": f"Claude could not summarize the plots: {error}"}
+
+# --- Show each plot with its caption and Claude's summary ---------------------
+summaries = st.session_state.eda_summaries
+if "error" in summaries:
+    st.warning(summaries["error"])
+for plot in eda_figures:
+    st.markdown(f"**{plot['number']}. {plot['title']}**")
+    st.caption(EDA_PLOTS[plot["number"] - 1]["reason"])
+    if plot["fig"] is None:
+        st.warning("Columns not found: " + ", ".join(f"`{c}`" for c in plot["missing"]))
+        continue
+    st.pyplot(plot["fig"])
+    plt.close(plot["fig"])
+    if plot["caption"]:
+        st.caption(plot["caption"])
+    if plot["number"] in summaries:
+        st.markdown(f"**Finding (Claude via LangChain):** {summaries[plot['number']]}")
+
+
+# ---------------------------------------------------------------------------
+# Statistical analysis: a t-test, an ANOVA and a correlation test, each tied
+# to a research question. Each test states its hypotheses, why it fits, and
+# its statistic and p-value; Claude (through LangChain) interprets the result.
+# ---------------------------------------------------------------------------
+ALPHA = 0.05
+
+st.header("Statistical Analysis")
+st.write(
+    f"Each test checks whether a pattern in the charts could just be chance. A result "
+    f"is **statistically significant** when the p-value is below **{ALPHA}**, meaning "
+    "a difference this large would be very unlikely if the null hypothesis were true. "
+    "With tens of thousands of participants, even small differences come out "
+    "significant, so each test also reports an **effect size** that shows how big "
+    "the difference is in practice."
+)
+
+
+def format_p(p):
+    """p-values this small round to 0 in the computer, so show them as a bound."""
+    if p == 0:
+        return "< 1e-300"
+    return f"{p:.2e}" if p < 0.001 else f"{p:.4f}"
+
+
+@st.cache_data
+def run_t_test(df):
+    """Welch's t-test: learners with immersion vs. without (among those asked)."""
+    asked = df[(df["speaker_cat"] != "native") & (df["asked_immersion"] == 1)]
+    yes = asked.loc[asked["Eng_country_yrs"] > 0, "elogit"]
+    no = asked.loc[asked["Eng_country_yrs"] == 0, "elogit"]
+    result = stats.ttest_ind(yes, no, equal_var=False)
+    pooled_sd = (((len(yes) - 1) * yes.var() + (len(no) - 1) * no.var())
+                 / (len(yes) + len(no) - 2)) ** 0.5
+    return {
+        "Test": "Welch's two-sample t-test",
+        "Group sizes": f"some immersion {len(yes):,}; no immersion {len(no):,}",
+        "Group means (elogit)": f"some immersion {yes.mean():.3f}; no immersion {no.mean():.3f}",
+        "Difference in means": f"{yes.mean() - no.mean():.3f}",
+        "Test statistic": f"t = {result.statistic:.2f} (df = {result.df:,.0f})",
+        "p-value": format_p(result.pvalue),
+        "Effect size": f"Cohen's d = {(yes.mean() - no.mean()) / pooled_sd:.2f}",
+    }
+
+
+@st.cache_data
+def run_anova(df):
+    """One-way ANOVA: elogit across the three speaker groups."""
+    order = ["native", "late", "foreign"]
+    groups = [df.loc[df["speaker_cat"] == g, "elogit"] for g in order]
+    result = stats.f_oneway(*groups)
+    grand_mean = df["elogit"].mean()
+    ss_between = sum(len(g) * (g.mean() - grand_mean) ** 2 for g in groups)
+    ss_total = ((df["elogit"] - grand_mean) ** 2).sum()
+    df_between, df_within = len(groups) - 1, len(df) - len(groups)
+    return {
+        "Test": "One-way ANOVA",
+        "Group sizes": "; ".join(f"{name} {len(g):,}" for name, g in zip(order, groups)),
+        "Group means (elogit)": "; ".join(f"{name} {g.mean():.3f}" for name, g in zip(order, groups)),
+        "Group SDs (elogit)": "; ".join(f"{name} {g.std():.3f}" for name, g in zip(order, groups)),
+        "Test statistic": f"F = {result.statistic:,.1f} (df = {df_between}, {df_within:,})",
+        "p-value": format_p(result.pvalue),
+        "Effect size": f"eta squared = {ss_between / ss_total:.3f} "
+                       f"({ss_between / ss_total:.1%} of score variation)",
+    }
+
+
+@st.cache_data
+def run_correlation(df):
+    """Pearson correlation: starting age vs. elogit, learners only."""
+    learn = df[df["speaker_cat"] != "native"]
+    result = stats.pearsonr(learn["Eng_start"], learn["elogit"])
+    r = result.statistic
+    return {
+        "Test": "Pearson correlation",
+        "Sample size": f"{len(learn):,} learners",
+        "Test statistic": f"r = {r:.3f}",
+        "p-value": format_p(result.pvalue),
+        "Effect size": f"r squared = {r ** 2:.3f} ({r ** 2:.1%} of score variation)",
+        "Check (Spearman rank correlation)": f"rho = {stats.spearmanr(learn['Eng_start'], learn['elogit']).statistic:.3f}",
+    }
+
+
+STAT_TESTS = [
+    {
+        "name": "t-test: does immersion lead to better scores?",
+        "question": "Q2: Do non-native participants who experienced immersion score "
+                    "better than non-native participants who did not?",
+        "null": "Learners with some immersion and learners with no immersion have the "
+                "same average grammar score (elogit).",
+        "alternative": "The two groups have different average scores.",
+        "why": "We compare the average of one numeric variable (`elogit`) between exactly "
+               "**two independent groups** (learners who lived in an English-speaking "
+               "country vs. those who did not), which is what a two-sample t-test does. "
+               "Welch's version is used because it does not assume the two groups have "
+               "the same spread. Only learners who were asked the immersion questions "
+               "(`asked_immersion` = 1) are included, so blanks are not counted as 0.",
+        "code": 'asked = data[(data["speaker_cat"] != "native") & (data["asked_immersion"] == 1)]\n'
+                'yes = asked.loc[asked["Eng_country_yrs"] > 0, "elogit"]\n'
+                'no = asked.loc[asked["Eng_country_yrs"] == 0, "elogit"]\n'
+                "stats.ttest_ind(yes, no, equal_var=False)",
+        "columns": ["speaker_cat", "asked_immersion", "Eng_country_yrs", "elogit"],
+        "run": run_t_test,
+    },
+    {
+        "name": "ANOVA: how do the speaker groups compare?",
+        "question": "Q3: How do the speaker groups (native, late learners and foreign "
+                    "speakers) compare?",
+        "null": "Native speakers, late learners and foreign speakers all have the same "
+                "average grammar score (elogit).",
+        "alternative": "At least one group's average score is different.",
+        "why": "We compare the average of one numeric variable (`elogit`) across **three "
+               "groups**. Running several t-tests would raise the chance of a false "
+               "positive, so a one-way ANOVA tests all three groups at once. The groups "
+               "are large and their spreads are similar (standard deviations shown "
+               "below), so the standard ANOVA is reliable here.",
+        "code": 'groups = [data.loc[data["speaker_cat"] == g, "elogit"]\n'
+                '          for g in ["native", "late", "foreign"]]\n'
+                "stats.f_oneway(*groups)",
+        "columns": ["speaker_cat", "elogit"],
+        "run": run_anova,
+    },
+    {
+        "name": "Correlation: does starting age affect the score?",
+        "question": "Q1: Does the age you started learning English affect your grammar "
+                    "score?",
+        "null": "There is no linear relationship between the age a learner started "
+                "learning English (`Eng_start`) and their grammar score (r = 0).",
+        "alternative": "There is a linear relationship (r is not 0).",
+        "why": "Both variables are **numeric**, and we want to know whether they move "
+               "together, which is what a correlation test measures. Only learners are "
+               "included, because every native speaker has `Eng_start` = 0, which would "
+               "distort the relationship. Spearman's rank correlation is shown as a "
+               "check, since it does not require a straight-line relationship.",
+        "code": 'learners = data[data["speaker_cat"] != "native"]\n'
+                'stats.pearsonr(learners["Eng_start"], learners["elogit"])',
+        "columns": ["speaker_cat", "Eng_start", "elogit"],
+        "run": run_correlation,
+    },
+]
+
+# Run each test whose columns exist
+for test in STAT_TESTS:
+    missing = [c for c in test["columns"] if c not in data.columns]
+    test["results"] = None if missing else test["run"](data)
+    test["missing"] = missing
+
+# Claude interprets every result in one batch through LangChain
+if st.session_state.get("stats_interpretation") is None:
+    prompts = []
+    for test in STAT_TESTS:
+        if test["results"] is None:
+            continue
+        results = "\n".join(f"- {k}: {v}" for k, v in test["results"].items())
+        prompts.append(f"""
+        You are a senior data scientist interpreting a statistical test for a student report.
+        The data is a cleaned 50,000-participant sample of an online English grammar quiz.
+        The score is elogit (higher is better). Learners = late + foreign speakers.
+
+        Research question: {test['question']}
+        Null hypothesis: {test['null']}
+        Results:
+        {results}
+
+        Interpret the result in context in 3 to 4 sentences: say whether to reject the null
+        hypothesis at alpha = {ALPHA}, how large the effect is in practical terms (use the
+        effect size), what it means for the research question, and one limitation (for
+        example, that the data is observational). Use only the numbers above. Plain text
+        only, no markdown or headings.
+        """)
+    with st.spinner("Claude is interpreting the test results..."):
+        st.session_state.stats_interpretation = ask_claude_many(prompts) if prompts else []
+
+interpretations = iter(st.session_state.stats_interpretation)
+for number, test in enumerate(STAT_TESTS, start=1):
+    st.subheader(f"Test {number}. {test['name']}")
+    if test["results"] is None:
+        st.warning("Columns not found: " + ", ".join(f"`{c}`" for c in test["missing"]))
+        continue
+    st.markdown(f"**Research question:** {test['question']}")
+    st.markdown(f"**Null hypothesis (H0):** {test['null']}  \n"
+                f"**Alternative hypothesis (H1):** {test['alternative']}")
+    st.markdown(f"**Why this test:** {test['why']}")
+    st.code(test["code"], language="python")
+    st.dataframe(pd.DataFrame(test["results"].items(), columns=["Result", "Value"]),
+                 hide_index=True)
+    st.markdown("**Interpretation (Claude via LangChain):**")
+    st.write(next(interpretations, "No interpretation available."))
+
+
+# ---------------------------------------------------------------------------
+# Machine learning: a baseline Linear Regression that predicts the grammar
+# score (elogit) from the participant's background. Follows the course
+# workflow: split -> train -> predict on the test set -> score.
+# Claude interprets the results through a LangChain chain
+# (prompt template -> Claude -> structured output).
+# ---------------------------------------------------------------------------
+ML_TARGET = "elogit"
+ML_TOP_N = 15  # keep the 15 most common first languages / countries, the rest become "Other"
+
+# Numeric inputs: column -> what it measures
+ML_NUMERIC = {
+    "Eng_start": "Age started learning English (Q1)",
+    "Eng_country_yrs": "Years lived in an English-speaking country (Q2)",
+    "Lived_Eng_per": "Share of years since starting English spent in an English-speaking country (Q2, Q8)",
+    "house_Eng": "Lived in an English-speaking household, 1 = yes (Q2)",
+    "asked_immersion": "Was asked the immersion questions, 1 = yes (keeps the 0-filled blanks honest)",
+    "age": "Age at the time of the quiz",
+    "natlangs_count": "Number of native languages (Q5)",
+    "primelangs_count": "Number of primary languages (Q5)",
+    "countries_count": "Number of countries lived in (Q6)",
+}
+# Category inputs: column -> (reference group, what it measures)
+ML_CATEGORICAL = {
+    "speaker_cat": ("native", "Speaker group (Q3)"),
+    "language_1": ("English", "First native language (Q4)"),
+    "currcountry": ("United States", "Current country (Q6)"),
+    "education": ("Less than HS", "Education level (Q7)"),
+    "gender": ("female", "Gender"),
+}
+
+st.header("Machine Learning")
+st.write(
+    "A machine learning model learns from examples to **predict** a value. Here the "
+    f"model predicts each participant's grammar score (`{ML_TARGET}`) from their language "
+    "background. This is a **regression** problem, because the score is a number. "
+    "**Linear Regression** is the baseline model: it fits one weight (coefficient) per "
+    "input, so it is easy to read and gives a starting score for later models to beat."
+)
+
+
+@st.cache_data
+def prepare_ml_data(df):
+    """Build the model table: fill immersion blanks, group rare categories, keep model columns."""
+    model_df = prepare_for_model(df)  # fills "not asked" immersion blanks with 0 on a copy
+    for column in ["language_1", "currcountry"]:
+        top = model_df[column].value_counts().index[:ML_TOP_N]
+        model_df[column] = model_df[column].where(model_df[column].isin(top), "Other")
+    model_df = model_df[list(ML_NUMERIC) + list(ML_CATEGORICAL) + [ML_TARGET]].dropna()
+    model_df[list(ML_NUMERIC)] = model_df[list(ML_NUMERIC)].astype(float)
+    model_df[list(ML_CATEGORICAL)] = model_df[list(ML_CATEGORICAL)].astype(str)
+    return model_df
+
+
+@st.cache_data
+def train_linear_regression(model_df):
+    """Split 80/20, train Linear Regression, and score it on the unseen test set."""
+    X = model_df.drop(columns=ML_TARGET)
+    y = model_df[ML_TARGET]
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    # Each category is compared with its reference group (if a file lacks it, use the most common value)
+    references = [ref if ref in set(X_train[col]) else X_train[col].mode()[0]
+                  for col, (ref, _) in ML_CATEGORICAL.items()]
+    encoder = OneHotEncoder(drop=references, handle_unknown="ignore",
+                            feature_name_combiner=lambda col, value: f"{col} = {value}")
+    model = Pipeline([
+        ("encode", ColumnTransformer([("categories", encoder, list(ML_CATEGORICAL))],
+                                     remainder="passthrough", verbose_feature_names_out=False)),
+        ("regression", LinearRegression()),
+    ])
+    model.fit(X_train, y_train)
+
+    train_pred = model.predict(X_train)
+    test_pred = model.predict(X_test)
+    average_guess = [y_train.mean()] * len(y_test)
+    metrics = pd.DataFrame({
+        "Metric": ["R squared", "MAE", "RMSE"],
+        "Training set": [r2_score(y_train, train_pred), mean_absolute_error(y_train, train_pred),
+                         root_mean_squared_error(y_train, train_pred)],
+        "Test set": [r2_score(y_test, test_pred), mean_absolute_error(y_test, test_pred),
+                     root_mean_squared_error(y_test, test_pred)],
+        "Reference: always guess the average (test set)": [
+            r2_score(y_test, average_guess), mean_absolute_error(y_test, average_guess),
+            root_mean_squared_error(y_test, average_guess)],
+    })
+    coefficients = pd.DataFrame({
+        "Input": model["encode"].get_feature_names_out(),
+        "Coefficient": model["regression"].coef_,
+    }).sort_values("Coefficient", key=abs, ascending=False, ignore_index=True)
+    return {
+        "metrics": metrics,
+        "coefficients": coefficients,
+        "intercept": model["regression"].intercept_,
+        "references": dict(zip(ML_CATEGORICAL, references)),
+        "train_rows": len(X_train),
+        "test_rows": len(X_test),
+        "test_actual": y_test.to_numpy(),
+        "test_predicted": test_pred,
+    }
+
+
+# LangChain: a prompt template piped into Claude with a structured-output parser.
+class ModelInterpretation(BaseModel):
+    """Claude's interpretation of the Linear Regression results, one field per report part."""
+    performance: str = Field(description="2-3 sentences: how well the model predicts on the test "
+                                         "set, using R squared, MAE and RMSE, compared with the "
+                                         "always-guess-the-average reference and the training set.")
+    key_inputs: list[str] = Field(description="4-5 short sentences, each about one input that "
+                                              "matters most: its coefficient and what it means.")
+    predicted_vs_actual_chart: str = Field(description="1-2 sentences interpreting the "
+                                                       "predicted-vs-actual scatter plot.")
+    coefficient_chart: str = Field(description="1-2 sentences interpreting the coefficient bar chart.")
+    research_questions: str = Field(description="2-3 sentences: what the model says about the "
+                                                "research questions (starting age, immersion, "
+                                                "speaker group, native language, country, education).")
+    limitations: str = Field(description="1-2 sentences: limitations of this linear model and why "
+                                         "a more flexible model may do better.")
+
+
+ml_prompt = ChatPromptTemplate.from_messages([
+    ("system",
+     "You are a senior data scientist interpreting a machine learning model for a student "
+     "data science report. Use only the numbers you are given; do not invent any. Write in "
+     "plain text, with no markdown."),
+    ("human",
+     "The data is a cleaned sample of an online English grammar quiz. The model is a "
+     "Linear Regression that predicts the grammar score elogit (higher is better) from each "
+     "participant's background. It was trained on {train_rows} rows and tested on "
+     "{test_rows} unseen rows.\n\n"
+     "Inputs and what they measure:\n{inputs}\n\n"
+     "Category inputs are compared with these reference groups: {references}. A category "
+     "coefficient is the score difference from its reference group; a numeric coefficient "
+     "is the change in score for one more unit, holding the other inputs constant. "
+     "Intercept: {intercept:.3f}.\n\n"
+     "Metrics:\n{metrics}\n\n"
+     "Coefficients (sorted by size):\n{coefficients}\n\n"
+     "The two charts in the report are attached as images: first, a scatter plot of "
+     "predicted vs. actual scores on the test set, with a dashed diagonal line for perfect "
+     "predictions; second, a bar chart of the 20 largest coefficients. Describe what you "
+     "see in them.\n\n"
+     "Research questions: Q1 starting age, Q2 immersion, Q3 speaker groups, Q4 native "
+     "language, Q5 number of languages, Q6 country, Q7 education, Q8 amount of immersion."),
+    MessagesPlaceholder("charts"),
+])
+
+
+# method="json_schema": Claude answers in JSON that matches the class (forced tool
+# calling, LangChain's default, is not supported on claude-opus-5-5)
+ml_chain = ml_prompt | llm.with_structured_output(ModelInterpretation, method="json_schema")
+
+st.subheader("Linear Regression (baseline model)")
+needed = list(ML_NUMERIC) + list(ML_CATEGORICAL) + [ML_TARGET]
+missing_ml = [c for c in needed if c not in data.columns]
+if missing_ml:
+    st.warning("Columns not found: " + ", ".join(f"`{c}`" for c in missing_ml))
+else:
+    model_data = prepare_ml_data(data)
+    lr = train_linear_regression(model_data)
+
+    # 1. Setup
+    st.markdown(
+        f"**Target:** `{ML_TARGET}`  \n"
+        f"**Split:** 80% training ({lr['train_rows']:,} rows) and 20% test "
+        f"({lr['test_rows']:,} rows the model never sees while training), `random_state=42`.  \n"
+        "**Preparation:** `prepare_for_model()` fills the immersion blanks for people who were "
+        "not asked with 0, and `asked_immersion` tells the model which zeros mean "
+        f"\"not asked\". The {ML_TOP_N} most common first languages and countries are kept; the "
+        "rest are grouped as \"Other\". Category inputs are turned into yes/no (one-hot) columns."
+    )
+    inputs_table = pd.DataFrame(
+        [(col, "Number", "-", what) for col, what in ML_NUMERIC.items()]
+        + [(col, "Category", lr["references"][col], what)
+           for col, (_, what) in ML_CATEGORICAL.items()],
+        columns=["Input", "Type", "Reference group", "What it measures"],
+    )
+    st.dataframe(inputs_table, hide_index=True)
+    st.code(
+        'X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)\n'
+        'model = Pipeline([\n'
+        '    ("encode", ColumnTransformer([("categories", OneHotEncoder(drop=references), categories)],\n'
+        '                                 remainder="passthrough")),\n'
+        '    ("regression", LinearRegression()),\n'
+        '])\n'
+        'model.fit(X_train, y_train)\n'
+        'test_pred = model.predict(X_test)',
+        language="python",
+    )
+
+    # 2. Results
+    st.markdown("**Results**")
+    st.dataframe(lr["metrics"].style.format(precision=3), hide_index=True)
+    st.caption(
+        "R squared: share of score variation the model explains (1 = perfect). "
+        "MAE: average size of a prediction error, in elogit points. "
+        "RMSE: like MAE, but large errors count more. "
+        "Similar training and test results mean the model is not overfitting."
+    )
+
+    # Charts (built first so they can also be sent to Claude)
+    fig_pred, ax = plt.subplots(figsize=(7, 6))
+    ax.scatter(lr["test_actual"], lr["test_predicted"], alpha=0.1, s=6)
+    low = min(lr["test_actual"].min(), lr["test_predicted"].min())
+    high = max(lr["test_actual"].max(), lr["test_predicted"].max())
+    ax.plot([low, high], [low, high], color="crimson", linestyle="--", label="Perfect prediction")
+    ax.set_xlabel("Actual score (elogit)")
+    ax.set_ylabel("Predicted score (elogit)")
+    ax.legend()
+
+    top = lr["coefficients"].head(20).iloc[::-1]
+    fig_coef, ax = plt.subplots(figsize=(9, 7))
+    ax.barh(top["Input"], top["Coefficient"],
+            color=["#2a7ab9" if c > 0 else "#d1495b" for c in top["Coefficient"]])
+    ax.axvline(0, color="black", linewidth=0.8)
+    ax.set_xlabel("Change in predicted score (elogit)")
+    fig_coef.tight_layout()
+
+    # Claude interprets the results and both charts (once per data source)
+    if st.session_state.get("ml_interpretation") is None:
+        with st.spinner("Claude is interpreting the model results..."):
+            try:
+                st.session_state.ml_interpretation = ml_chain.invoke({
+                    "train_rows": f"{lr['train_rows']:,}",
+                    "test_rows": f"{lr['test_rows']:,}",
+                    "inputs": "\n".join(f"- {c}: {w}" for c, w in ML_NUMERIC.items())
+                              + "\n" + "\n".join(f"- {c}: {w}" for c, (_, w) in ML_CATEGORICAL.items()),
+                    "references": ", ".join(f"{c} = {r}" for c, r in lr["references"].items()),
+                    "intercept": lr["intercept"],
+                    "metrics": lr["metrics"].round(3).to_string(index=False),
+                    "coefficients": lr["coefficients"].round(3).to_string(index=False),
+                    "charts": [HumanMessage(content=[figure_to_image(fig_pred),
+                                                     figure_to_image(fig_coef)])],
+                })
+            except Exception as error:
+                st.session_state.ml_interpretation = f"Claude could not interpret the results: {error}"
+    ml_ai = st.session_state.ml_interpretation
+    has_ai = isinstance(ml_ai, ModelInterpretation)
+    if has_ai:
+        st.markdown(f"**Interpretation (Claude via LangChain):** {ml_ai.performance}")
+    else:
+        st.warning(ml_ai or "Claude declined to interpret the model results.")
+
+    # 3. Predicted vs. actual
+    st.markdown("**Predicted vs. actual scores (test set)**")
+    st.pyplot(fig_pred)
+    plt.close(fig_pred)
+    st.caption("Each dot is one test-set participant. Dots on the dashed line were predicted exactly.")
+    if has_ai:
+        st.write(ml_ai.predicted_vs_actual_chart)
+
+    # 4. Coefficients
+    st.markdown("**What the model learned: the 20 largest coefficients**")
+    st.pyplot(fig_coef)
+    plt.close(fig_coef)
+    st.caption(
+        "Blue raises the predicted score, red lowers it. A category's bar is its difference from "
+        "the reference group; a number's bar is the change for one more unit (for example, one "
+        "more year of starting age), with the other inputs held constant."
+    )
+    # Number bars are per unit, so a small per-year effect like starting age can be left
+    # off the top 20 even though it adds up over the years people actually differ by.
+    coef_table = lr["coefficients"].set_index("Input")["Coefficient"]
+    if "Eng_start" in coef_table.index:
+        per_year = coef_table["Eng_start"]
+        rank = list(lr["coefficients"]["Input"]).index("Eng_start") + 1
+        shown = "is" if rank <= 20 else "is not"
+        st.caption(
+            "Because number bars are per unit, small per-unit effects can hide large real ones: "
+            f"starting age (`Eng_start`, {per_year:+.3f} per year) {shown} in the top 20 "
+            f"(it ranks {rank} of {len(coef_table)}), but starting 10 years later changes the "
+            f"predicted score by about {10 * per_year:+.2f}, and starting at 20 instead of 1 by "
+            f"about {19 * per_year:+.2f}."
+        )
+    if has_ai:
+        st.write(ml_ai.coefficient_chart)
+    with st.expander("All coefficients"):
+        st.dataframe(lr["coefficients"].style.format({"Coefficient": "{:.3f}"}), hide_index=True)
+
+    # 5. Claude's interpretation for the research questions
+    if has_ai:
+        st.markdown("**Key inputs (Claude via LangChain):**")
+        st.markdown("\n".join(f"- {point}" for point in ml_ai.key_inputs))
+        st.markdown(f"**What this means for the research questions:** {ml_ai.research_questions}")
+        st.markdown(f"**Limitations:** {ml_ai.limitations}")
+
+
+# ---------------------------------------------------------------------------
+# Advanced model: Random Forest, trained on the same rows, inputs and 80/20
+# split as the Linear Regression so the two can be compared fairly.
+# Claude compares the two models through a second LangChain chain.
+# ---------------------------------------------------------------------------
+RF_TREES = 200
+RF_MIN_LEAF = 20  # each prediction averages at least 20 training participants
+IMMERSION_AMOUNTS = ["Eng_country_yrs", "Lived_Eng_per", "house_Eng"]
+
+
+@st.cache_data
+def train_random_forest(model_df):
+    """Split 80/20 (same split as Linear Regression), train a Random Forest, and score it."""
+    X = model_df.drop(columns=ML_TARGET)
+    y = model_df[ML_TARGET]
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    # Trees don't need a reference group, so every category gets its own yes/no column
+    model = Pipeline([
+        ("encode", ColumnTransformer(
+            [("categories", OneHotEncoder(handle_unknown="ignore"), list(ML_CATEGORICAL))],
+            remainder="passthrough", verbose_feature_names_out=False)),
+        ("forest", RandomForestRegressor(n_estimators=RF_TREES, min_samples_leaf=RF_MIN_LEAF,
+                                         max_features=0.5, n_jobs=-1, random_state=42)),
+    ])
+    model.fit(X_train, y_train)
+
+    train_pred = model.predict(X_train)
+    test_pred = model.predict(X_test)
+
+    # Permutation importance: shuffle one input at a time on the test set and
+    # measure how much R squared drops. Works on the original 14 inputs, so a
+    # category like language_1 gets one score instead of one per language.
+    importance = permutation_importance(model, X_test, y_test, n_repeats=5,
+                                        random_state=42, n_jobs=-1)
+    importances = pd.DataFrame({
+        "Input": X_test.columns,
+        "Importance (drop in R squared)": importance.importances_mean,
+    }).sort_values("Importance (drop in R squared)", ascending=False, ignore_index=True)
+
+    # Two extra checks, using the same shuffle-and-score idea:
+    # (a) shuffle Eng_start only among learners, so natives keep their 0. This shows how much
+    #     starting age matters among learners, not just for telling natives from learners.
+    # (b) shuffle the three overlapping immersion inputs together, so the forest can't
+    #     swap one for another.
+    rng = np.random.default_rng(42)
+    base_r2 = r2_score(y_test, test_pred)
+    is_learner = (X_test["speaker_cat"] != "native").to_numpy()
+
+    def shuffled_drop(columns, rows):
+        drops = []
+        for _ in range(5):
+            shuffled = X_test.copy()
+            for column in columns:
+                values = shuffled[column].to_numpy().copy()
+                values[rows] = rng.permutation(values[rows])
+                shuffled[column] = values
+            drops.append(base_r2 - r2_score(y_test, model.predict(shuffled)))
+        return float(np.mean(drops))
+
+    start_among_learners = shuffled_drop(["Eng_start"], is_learner)
+    immersion_together = shuffled_drop(IMMERSION_AMOUNTS, np.ones(len(X_test), dtype=bool))
+
+    return {
+        "train_scores": [r2_score(y_train, train_pred), mean_absolute_error(y_train, train_pred),
+                         root_mean_squared_error(y_train, train_pred)],
+        "test_scores": [r2_score(y_test, test_pred), mean_absolute_error(y_test, test_pred),
+                        root_mean_squared_error(y_test, test_pred)],
+        "importances": importances,
+        "test_actual": y_test.to_numpy(),
+        "test_predicted": test_pred,
+        "test_start_age": X_test["Eng_start"].to_numpy(),
+        "test_is_learner": is_learner,
+        "start_among_learners": start_among_learners,
+        "immersion_together": immersion_together,
+    }
+
+
+class ForestInterpretation(BaseModel):
+    """Claude's comparison of the Random Forest with the Linear Regression baseline."""
+    comparison: str = Field(description="2-3 sentences: which model predicts better on the test set "
+                                        "and by how much (R squared, MAE, RMSE), and whether the "
+                                        "Random Forest overfits (training vs. test).")
+    predicted_vs_actual_chart: str = Field(description="1-2 sentences interpreting the Random Forest "
+                                                       "predicted-vs-actual scatter plot.")
+    importance_chart: str = Field(description="1-2 sentences interpreting the permutation importance "
+                                              "bar chart: which inputs the forest relies on most.")
+    starting_age_chart: str = Field(description="2 sentences interpreting the starting-age chart: "
+                                                "how well each model follows the actual average score "
+                                                "by starting age.")
+    research_questions: str = Field(description="2-3 sentences: what the Random Forest adds to the "
+                                                "research questions, especially Q1 starting age.")
+    limitations: str = Field(description="1-2 sentences: limitations of the Random Forest "
+                                         "(for example, it shows which inputs matter but not "
+                                         "the direction, and the data is observational).")
+
+
+rf_prompt = ChatPromptTemplate.from_messages([
+    ("system",
+     "You are a senior data scientist comparing two machine learning models for a student "
+     "data science report. Use only the numbers you are given; do not invent any. Write in "
+     "plain text, with no markdown."),
+    ("human",
+     "The data is a cleaned sample of an online English grammar quiz. Both models predict the "
+     "grammar score elogit (higher is better) from the same inputs, trained on the same "
+     "{train_rows} rows and tested on the same {test_rows} unseen rows. The baseline is a "
+     "Linear Regression. The advanced model is a Random Forest with {trees} trees, at least "
+     "{min_leaf} participants per leaf, and half of the inputs considered at each split.\n\n"
+     "Inputs:\n{inputs}\n\n"
+     "Metrics (both models, plus always guessing the training average):\n{metrics}\n\n"
+     "Random Forest permutation importance (how much test R squared drops when one input is "
+     "shuffled):\n{importances}\n\n"
+     "Extra importance checks (read the chart with these in mind): every native speaker has "
+     "Eng_start = 0, so part of Eng_start's importance comes from telling natives apart from "
+     "learners. Shuffling Eng_start only among learners drops R squared by "
+     "{start_among_learners:.4f}. The immersion inputs Eng_country_yrs, Lived_Eng_per and "
+     "house_Eng overlap, so each looks small alone; shuffled together they drop R squared by "
+     "{immersion_together:.4f}.\n\n"
+     "Average score by starting age, learners in the test set (ages with 30+ learners):\n"
+     "{by_age}\n\n"
+     "Three charts are attached as images: first, Random Forest predicted vs. actual scores on "
+     "the test set with a dashed line for perfect predictions; second, the permutation "
+     "importance bar chart; third, the average actual score by starting age for learners, "
+     "with the average predictions of both models. Describe what you see in them.\n\n"
+     "Research questions: Q1 starting age, Q2 immersion, Q3 speaker groups, Q4 native "
+     "language, Q5 number of languages, Q6 country, Q7 education, Q8 amount of immersion."),
+    MessagesPlaceholder("charts"),
+])
+rf_chain = rf_prompt | llm.with_structured_output(ForestInterpretation, method="json_schema")
+
+if not missing_ml:
+    st.subheader("Random Forest (advanced model)")
+    st.write(
+        "A **Random Forest** builds many decision trees, each on a random sample of the "
+        "training rows and a random half of the inputs, and averages their predictions. "
+        "Unlike Linear Regression, it does not have to draw one straight line: it can follow "
+        "curves, such as scores staying level for early starters and then dropping, and "
+        "combinations of inputs, such as starting age mattering differently by native language."
+    )
+    rf = train_random_forest(model_data)
+    same_split = len(rf["test_actual"]) == len(lr["test_actual"]) and \
+        (rf["test_actual"] == lr["test_actual"]).all()
+
+    # 1. Setup
+    st.markdown(
+        f"**Same setup as the baseline:** the same {lr['train_rows']:,} training and "
+        f"{lr['test_rows']:,} test rows, the same inputs and the same preparation, so any "
+        "difference in the scores comes from the model.  \n"
+        f"**Settings:** {RF_TREES} trees; every leaf holds at least {RF_MIN_LEAF} participants, "
+        "so a tree can't memorize single people; each split considers a random half of the "
+        "inputs (`max_features=0.5`), so the trees differ from each other."
+    )
+    st.code(
+        'model = Pipeline([\n'
+        '    ("encode", ColumnTransformer([("categories", OneHotEncoder(handle_unknown="ignore"), categories)],\n'
+        '                                 remainder="passthrough")),\n'
+        f'    ("forest", RandomForestRegressor(n_estimators={RF_TREES}, min_samples_leaf={RF_MIN_LEAF},\n'
+        '                                     max_features=0.5, random_state=42)),\n'
+        '])\n'
+        'model.fit(X_train, y_train)\n'
+        'test_pred = model.predict(X_test)',
+        language="python",
+    )
+    if not same_split:
+        st.warning("The Random Forest test set does not match the Linear Regression test set.")
+
+    # 2. Comparison table
+    st.markdown("**Results: Linear Regression vs. Random Forest**")
+    lr_metrics = lr["metrics"].set_index("Metric")
+    comparison = pd.DataFrame({
+        "Metric": ["R squared", "MAE", "RMSE"],
+        "Linear Regression (training)": lr_metrics["Training set"].to_numpy(),
+        "Linear Regression (test)": lr_metrics["Test set"].to_numpy(),
+        "Random Forest (training)": rf["train_scores"],
+        "Random Forest (test)": rf["test_scores"],
+        "Always guess the average (test)":
+            lr_metrics["Reference: always guess the average (test set)"].to_numpy(),
+    })
+    st.dataframe(comparison.style.format(precision=3), hide_index=True)
+    rf_r2, lr_r2 = rf["test_scores"][0], lr_metrics.loc["R squared", "Test set"]
+    st.caption(
+        f"Test R squared goes from {lr_r2:.3f} to {rf_r2:.3f}. The test set is what counts: "
+        "it is data neither model saw while training. A training score well above the test "
+        "score means the model learned some patterns that don't carry over to new people."
+    )
+
+    # Charts (built first so they can also be sent to Claude)
+    fig_rf_pred, ax = plt.subplots(figsize=(7, 6))
+    ax.scatter(rf["test_actual"], rf["test_predicted"], alpha=0.1, s=6, color="#2e8b57")
+    low = min(rf["test_actual"].min(), rf["test_predicted"].min())
+    high = max(rf["test_actual"].max(), rf["test_predicted"].max())
+    ax.plot([low, high], [low, high], color="crimson", linestyle="--", label="Perfect prediction")
+    ax.set_title("Random Forest: Predicted vs. Actual (test set)")
+    ax.set_xlabel("Actual score (elogit)")
+    ax.set_ylabel("Predicted score (elogit)")
+    ax.legend()
+
+    imp = rf["importances"].iloc[::-1]
+    fig_rf_imp, ax = plt.subplots(figsize=(9, 6))
+    ax.barh(imp["Input"], imp["Importance (drop in R squared)"], color="#2e8b57")
+    ax.set_title("Random Forest: Which Inputs Matter Most")
+    ax.set_xlabel("Drop in test R squared when the input is shuffled")
+    fig_rf_imp.tight_layout()
+
+    by_age = pd.DataFrame({
+        "Eng_start": rf["test_start_age"],
+        "Actual": rf["test_actual"],
+        "Linear Regression": lr["test_predicted"],
+        "Random Forest": rf["test_predicted"],
+    })[rf["test_is_learner"]].groupby("Eng_start").agg(
+        learners=("Actual", "size"), actual=("Actual", "mean"),
+        linear=("Linear Regression", "mean"), forest=("Random Forest", "mean"))
+    by_age = by_age[by_age["learners"] >= 30]
+    fig_rf_age, ax = plt.subplots(figsize=(10, 6))
+    ax.plot(by_age.index, by_age["actual"], color="black", linewidth=2.5, marker="o",
+            markersize=4, label="Actual average")
+    ax.plot(by_age.index, by_age["linear"], color="#2a7ab9", linestyle="--", linewidth=2,
+            label="Linear Regression (average prediction)")
+    ax.plot(by_age.index, by_age["forest"], color="#2e8b57", linewidth=2,
+            label="Random Forest (average prediction)")
+    ax.set_title("Average Score by Starting Age: Actual vs. Both Models (learners, test set)")
+    ax.set_xlabel("Age started learning English (Eng_start)")
+    ax.set_ylabel("Average grammar score (elogit)")
+    ax.legend()
+    fig_rf_age.tight_layout()
+
+    # Claude compares the two models and interprets the three charts (once per data source)
+    if st.session_state.get("rf_interpretation") is None:
+        with st.spinner("Claude is comparing the two models..."):
+            try:
+                st.session_state.rf_interpretation = rf_chain.invoke({
+                    "train_rows": f"{lr['train_rows']:,}",
+                    "test_rows": f"{lr['test_rows']:,}",
+                    "trees": RF_TREES,
+                    "min_leaf": RF_MIN_LEAF,
+                    "inputs": "\n".join(f"- {c}: {w}" for c, w in ML_NUMERIC.items())
+                              + "\n" + "\n".join(f"- {c}: {w}" for c, (_, w) in ML_CATEGORICAL.items()),
+                    "metrics": comparison.round(3).to_string(index=False),
+                    "importances": rf["importances"].round(4).to_string(index=False),
+                    "start_among_learners": rf["start_among_learners"],
+                    "immersion_together": rf["immersion_together"],
+                    "by_age": by_age.round(3).to_string(),
+                    "charts": [HumanMessage(content=[figure_to_image(fig_rf_pred),
+                                                     figure_to_image(fig_rf_imp),
+                                                     figure_to_image(fig_rf_age)])],
+                })
+            except Exception as error:
+                st.session_state.rf_interpretation = f"Claude could not interpret the results: {error}"
+    rf_ai = st.session_state.rf_interpretation
+    has_rf_ai = isinstance(rf_ai, ForestInterpretation)
+    if has_rf_ai:
+        st.markdown(f"**Interpretation (Claude via LangChain):** {rf_ai.comparison}")
+    else:
+        st.warning(rf_ai or "Claude declined to interpret the model results.")
+
+    # 3. Predicted vs. actual
+    st.markdown("**Predicted vs. actual scores (test set)**")
+    st.pyplot(fig_rf_pred)
+    plt.close(fig_rf_pred)
+    st.caption("Each dot is one test-set participant. Dots on the dashed line were predicted exactly.")
+    if has_rf_ai:
+        st.write(rf_ai.predicted_vs_actual_chart)
+
+    # 4. Feature importance
+    st.markdown("**What the model relies on: permutation importance**")
+    st.pyplot(fig_rf_imp)
+    plt.close(fig_rf_imp)
+    st.caption(
+        "Each input is shuffled on the test set, one at a time, breaking its link to the score. "
+        "The bar is how much R squared drops: a long bar means the model depends on that input. "
+        "Unlike a coefficient, it shows how much an input matters, not whether it raises or "
+        "lowers the score."
+    )
+    eng_start_importance = rf["importances"].set_index("Input").loc[
+        "Eng_start", "Importance (drop in R squared)"]
+    st.markdown(
+        "**Reading this chart with care.** Two inputs overlap with others, which changes "
+        "how their bars should be read:\n"
+        f"- **Starting age** ({eng_start_importance:.3f}) partly just tells natives apart from "
+        "learners, because every native has `Eng_start` = 0. Shuffling it **only among "
+        f"learners** (natives keep their 0) drops R squared by **{rf['start_among_learners']:.3f}**. "
+        "Starting age still matters for learners, but much less than the bar suggests.\n"
+        "- **Immersion** is measured three overlapping ways (`Eng_country_yrs`, "
+        "`Lived_Eng_per`, `house_Eng`), so the forest can use one in place of another and "
+        "each bar looks small. Shuffled **together**, they drop R squared by "
+        f"**{rf['immersion_together']:.3f}**, about as much as starting age among learners. "
+        "This agrees with the t-test, which found a clear immersion effect."
+    )
+    if has_rf_ai:
+        st.write(rf_ai.importance_chart)
+    with st.expander("All importances"):
+        st.dataframe(rf["importances"].style.format({"Importance (drop in R squared)": "{:.4f}"}),
+                     hide_index=True)
+
+    # 5. Starting age: does either model follow the real pattern?
+    st.markdown("**Starting age: actual scores vs. both models' predictions (learners)**")
+    st.pyplot(fig_rf_age)
+    plt.close(fig_rf_age)
+    st.caption(
+        "For learners in the test set, the black line is the real average score at each "
+        "starting age, and the other two lines are each model's average prediction for the "
+        "same people. Only ages with 30 or more learners in the test set are shown. "
+        "The closer a line follows the black one, the better that model captures how "
+        "starting age relates to the score."
+    )
+    if has_rf_ai:
+        st.write(rf_ai.starting_age_chart)
+
+    # 6. Claude's interpretation for the research questions
+    if has_rf_ai:
+        st.markdown(f"**What this means for the research questions:** {rf_ai.research_questions}")
+        st.markdown(f"**Limitations:** {rf_ai.limitations}")
